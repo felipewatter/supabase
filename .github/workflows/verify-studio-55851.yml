@@ -1,0 +1,60 @@
+name: Verify Studio PR 55851 on Windows
+on:
+  push:
+    branches: ['verify/studio-55851-windows']
+permissions:
+  contents: read
+jobs:
+  studio:
+    if: github.repository == 'felipewatter/supabase'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      TURBO_TELEMETRY_DISABLED: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+      SKIP_ASSET_UPLOAD: '1'
+    steps:
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: 0080af9b767fc3c007536ec913116c87bf185f2d
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Install pinned dependencies
+        shell: cmd
+        run: |
+          git rev-parse HEAD
+          call npm install --global pnpm@12.21.0 || exit /b 1
+          call pnpm --filter studio... --filter supabase install --frozen-lockfile --ignore-scripts
+      - name: Check default port and STUDIO_PORT through cmd.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Test-StudioStart([int]$port, [string]$command) {
+            $log = Join-Path $env:RUNNER_TEMP "studio-$port"
+            $proc = Start-Process -PassThru -FilePath $env:ComSpec -ArgumentList "/d /c $command" -RedirectStandardOutput "$log.out" -RedirectStandardError "$log.err"
+            try {
+              for ($i = 0; $i -lt 120; $i++) {
+                if ($proc.HasExited) { throw "Studio exited with $($proc.ExitCode)" }
+                try {
+                  $response = Invoke-WebRequest "http://localhost:$port/@vite/client" -TimeoutSec 5 -NoProxy
+                  if ($response.StatusCode -eq 200 -and $response.Content -match 'createHotContext') {
+                    Write-Host "$command served the Vite client on port $port (HTTP 200)"
+                    return
+                  }
+                } catch { }
+                Start-Sleep -Seconds 2
+              }
+              throw "Timed out on port $port"
+            } finally {
+              if (!$proc.HasExited) { taskkill.exe /PID $proc.Id /T /F | Out-Null }
+              Get-Content "$log.out","$log.err" -Tail 30
+            }
+          }
+          Remove-Item Env:STUDIO_PORT -ErrorAction SilentlyContinue
+          Test-StudioStart 8082 'pnpm --filter studio dev'
+          $env:STUDIO_PORT = '8162'
+          Test-StudioStart 8162 'pnpm dev:studio'
+          exit 0
