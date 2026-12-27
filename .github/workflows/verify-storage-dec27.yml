@@ -1,0 +1,65 @@
+name: Storage regression checks
+on:
+  push:
+    branches: ['verify/storage-55921-55922']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'felipewatter/supabase'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - change: review
+            revision: 6ce942559b7bec404dca486eb03ef4d9719a3142
+          - change: rename
+            revision: c84e52c077ed6e42ff6177f1343326e36606d201
+          - change: range
+            revision: e0dc6c3826e44b95bf96e23a3ab7624bc7a9e68d
+    env:
+      TURBO_TELEMETRY_DISABLED: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+      SKIP_ASSET_UPLOAD: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ matrix.revision }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Install pinned dependencies
+        run: |
+          git rev-parse HEAD
+          npm install --global pnpm@12.21.0
+          pnpm --filter studio... --filter supabase install --frozen-lockfile --ignore-scripts
+      - name: Verify the regression against the parent
+        if: matrix.change != 'review'
+        run: |
+          git restore --source=HEAD^ --worktree -- apps/studio/state/storage-explorer.tsx
+          if pnpm --filter studio exec vitest run --retry=0 state/storage-explorer.test.ts > "$RUNNER_TEMP/before.log" 2>&1; then
+            echo 'Unexpected pass on parent'
+            exit 1
+          fi
+          tail -65 "$RUNNER_TEMP/before.log"
+          grep -F 'AssertionError' "$RUNNER_TEMP/before.log"
+          git restore --worktree -- apps/studio/state/storage-explorer.tsx
+      - name: Run Storage tests
+        run: |
+          git diff --exit-code
+          pnpm --filter studio exec vitest run --retry=0 --maxWorkers=1 state/storage-explorer.test.ts components/interfaces/Storage/StorageExplorer/StorageExplorer.utils.test.ts
+      - name: Check formatting and types
+        run: |
+          pnpm format:check
+          pnpm --filter studio exec oxlint state/storage-explorer.tsx state/storage-explorer.test.ts
+          pnpm --filter studio exec tsc --noEmit --singleThreaded
+      - name: Build Studio without uploads
+        if: matrix.change != 'review'
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: npm run build -- --filter=studio --concurrency=1 --env-mode=loose
