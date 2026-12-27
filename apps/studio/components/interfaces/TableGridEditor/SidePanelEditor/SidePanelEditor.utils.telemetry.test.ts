@@ -6,13 +6,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ForeignKey } from './ForeignKeySelector/ForeignKeySelector.types'
 import type { ColumnField } from './SidePanelEditor.types'
-import { createColumn, updateColumn, updateTable } from './SidePanelEditor.utils'
+import { createColumn, duplicateTable, updateColumn, updateTable } from './SidePanelEditor.utils'
 import type { ForeignKeyConstraint } from '@/data/database/foreign-key-constraints-query'
 import { databaseKeys } from '@/data/database/keys'
 import { getQueryClient } from '@/data/query-client'
 import { tableEditorKeys } from '@/data/table-editor/keys'
 import type { RetrieveTableResult } from '@/data/tables/table-retrieve-query'
-import { formatSql } from '@/lib/formatSql'
 import type { SafePostgresColumn } from '@/lib/postgres-types'
 import { addAPIMock, type APIErrorBody } from '@/tests/lib/msw'
 
@@ -138,12 +137,16 @@ const newEmailField: ColumnField = {
 /** Every util here runs its SQL through this endpoint; only the table retrieve needs a result. */
 const mockPgMeta = ({
   failAddColumn = false,
+  failPrimaryKey = false,
+  failSequence = false,
   failRename = false,
   failForeignKey = false,
   table = baseTable,
   queries,
 }: {
   failAddColumn?: boolean
+  failPrimaryKey?: boolean
+  failSequence?: boolean
   failRename?: boolean
   failForeignKey?: boolean
   table?: RetrieveTableResult
@@ -155,6 +158,15 @@ const mockPgMeta = ({
     response: async ({ request }) => {
       const { query } = (await request.json()) as { query: string }
       queries?.push(query)
+      if (failPrimaryKey && query.includes('ADD PRIMARY KEY')) {
+        return HttpResponse.json<APIErrorBody>({ message: 'Duplicate key' }, { status: 400 })
+      }
+      if (failSequence && query.includes('setval(')) {
+        return HttpResponse.json<APIErrorBody>(
+          { message: 'Sequence update failed' },
+          { status: 400 }
+        )
+      }
       if (failForeignKey && query.includes('ADD FOREIGN KEY')) {
         return HttpResponse.json<APIErrorBody>(
           { message: 'insert or update violates foreign key constraint' },
@@ -180,6 +192,17 @@ const mockPgMeta = ({
     },
   })
 
+function expectTransaction(queries: string[]) {
+  const writes = queries.filter((query) =>
+    /BEGIN;|ALTER TABLE|CREATE TABLE|INSERT INTO|setval\(/.test(query)
+  )
+  expect(writes).toHaveLength(1)
+  const sql = writes[0]
+  expect(sql.match(/BEGIN;|COMMIT;/g)).toEqual(['BEGIN;', 'COMMIT;'])
+  expect(sql.trim()).toMatch(/^BEGIN;.*COMMIT;$/s)
+  return sql
+}
+
 const updateTableArgs = {
   projectRef,
   connectionString,
@@ -198,6 +221,31 @@ describe('SidePanelEditor.utils telemetry', () => {
   })
 
   describe('createColumn', () => {
+    it('submits the column and key replacement together even when the new key is rejected', async () => {
+      const queries: string[] = []
+      mockPgMeta({ queries, failPrimaryKey: true })
+      const result = await createColumn({
+        projectRef,
+        connectionString,
+        payload: {
+          schema: 'public',
+          table: 'users',
+          name: 'code',
+          type: { name: 'int8', isArray: false },
+          isPrimaryKey: true,
+        },
+        selectedTable: baseTable,
+        primaryKey: { id: 1, name: 'users_pkey', type: 'p' },
+        track: mockTrack,
+      })
+
+      expect(result.error).toBeDefined()
+      expect(mockTrack).not.toHaveBeenCalled()
+      expect(expectTransaction(queries)).toMatch(
+        /ADD COLUMN code.*DROP CONSTRAINT users_pkey;.*ADD PRIMARY KEY \(id, code\)/s
+      )
+    })
+
     it('scopes hasForeignKey to the column being created', async () => {
       mockPgMeta()
 
@@ -248,6 +296,29 @@ describe('SidePanelEditor.utils telemetry', () => {
   })
 
   describe('updateColumn', () => {
+    it('keeps the column edit and foreign key in the same failing request', async () => {
+      const queries: string[] = []
+      mockPgMeta({ queries, failForeignKey: true })
+      const result = await updateColumn({
+        projectRef,
+        connectionString,
+        originalColumn: orgIdColumn,
+        selectedTable: { ...baseTable, columns: [idColumn, orgIdColumn] },
+        payload: { name: 'team_id' },
+        foreignKeyRelations: [
+          { ...activeOrgFk, deletionAction: FOREIGN_KEY_CASCADE_ACTION.CASCADE },
+        ],
+        existingForeignKeyRelations: [existingOrgFk],
+        track: mockTrack,
+      })
+
+      expect(result?.error).toBeDefined()
+      expect(mockTrack).not.toHaveBeenCalled()
+      expect(expectTransaction(queries)).toMatch(
+        /DROP CONSTRAINT IF EXISTS fk_users_org_id.*RENAME COLUMN org_id TO team_id.*ADD FOREIGN KEY \(team_id\) REFERENCES public.organizations/s
+      )
+    })
+
     it('does not save a partial edit if the existing primary key constraint is unavailable', async () => {
       const queries: string[] = []
       mockPgMeta({ queries })
@@ -463,7 +534,66 @@ describe('SidePanelEditor.utils telemetry', () => {
     })
   })
 
+  describe('duplicateTable', () => {
+    it('propagates a sequence failure from the same transaction as the copy', async () => {
+      const queries: string[] = []
+      mockPgMeta({ queries, failSequence: true })
+      await expect(
+        duplicateTable(
+          projectRef,
+          connectionString,
+          { name: 'users_copy' },
+          {
+            duplicateTable: baseTable,
+            isRLSEnabled: true,
+            isDuplicateRows: true,
+            foreignKeyRelations: [],
+          }
+        )
+      ).rejects.toThrow()
+
+      expect(queries).toHaveLength(1)
+      expect(expectTransaction(queries)).toMatch(
+        /CREATE TABLE public.users_copy.*INSERT INTO public.users_copy.*setval\(pg_get_serial_sequence\('public.users_copy', 'id'\).*ENABLE ROW LEVEL SECURITY/s
+      )
+    })
+
+    it('skips both the insert and sequence updates for a structure-only copy', async () => {
+      const queries: string[] = []
+      mockPgMeta({ queries, table: { ...baseTable, name: 'users_copy' } })
+      await duplicateTable(
+        projectRef,
+        connectionString,
+        { name: 'users_copy' },
+        {
+          duplicateTable: baseTable,
+          isRLSEnabled: false,
+          isDuplicateRows: false,
+          foreignKeyRelations: [],
+        }
+      )
+      const sql = expectTransaction(queries)
+      expect(sql).toContain('CREATE TABLE public.users_copy')
+      expect(sql).not.toMatch(/INSERT INTO|setval\(|ENABLE ROW LEVEL SECURITY/)
+    })
+  })
+
   describe('updateTable', () => {
+    it('uses the destination for column edits after moving and renaming the table', async () => {
+      const queries: string[] = []
+      const table = { ...baseTable, columns: [idColumn, orgIdColumn] }
+      mockPgMeta({ queries, table })
+      await updateTable({
+        ...updateTableArgs,
+        table,
+        payload: { schema: 'archive', name: 'accounts' },
+        columns: [{ ...idField, name: 'user_id' }, newEmailField],
+      })
+      expect(expectTransaction(queries)).toMatch(
+        /ALTER TABLE public.users SET SCHEMA archive;.*ALTER TABLE archive.users RENAME TO accounts;.*ALTER TABLE archive.accounts DROP COLUMN org_id.*ALTER TABLE archive.accounts RENAME COLUMN id TO user_id;.*ALTER TABLE archive.accounts ADD COLUMN email/s
+      )
+    })
+
     it('reports persisted changes and columnCountChanged without firing table_column_* events', async () => {
       mockPgMeta()
 
@@ -475,7 +605,6 @@ describe('SidePanelEditor.utils telemetry', () => {
 
       expect(noOpResult).toMatchObject({
         hasChanges: false,
-        hasError: false,
         columnCountChanged: false,
       })
       expect(mockTrack).not.toHaveBeenCalled()
@@ -488,7 +617,6 @@ describe('SidePanelEditor.utils telemetry', () => {
 
       expect(renameResult).toMatchObject({
         hasChanges: true,
-        hasError: false,
         columnCountChanged: false,
       })
       expect(mockTrack).not.toHaveBeenCalled()
@@ -501,7 +629,6 @@ describe('SidePanelEditor.utils telemetry', () => {
 
       expect(addColumnResult).toMatchObject({
         hasChanges: true,
-        hasError: false,
         columnCountChanged: true,
       })
       expect(mockTrack).not.toHaveBeenCalled()
@@ -539,7 +666,7 @@ describe('SidePanelEditor.utils telemetry', () => {
         expect(queries.some((query) => query.includes('RENAME COLUMN'))).toBe(true)
         expect(queries.some((query) => query.includes('DROP CONSTRAINT'))).toBe(false)
         expect(queries.some((query) => query.includes('PRIMARY KEY'))).toBe(false)
-        expect(result).toMatchObject({ hasChanges: true, hasError: false })
+        expect(result).toMatchObject({ hasChanges: true })
       })
 
       it('leaves the primary key alone when only an unrelated column changes', async () => {
@@ -583,20 +710,15 @@ describe('SidePanelEditor.utils telemetry', () => {
           ],
         })
       }
-      const foreignKeyWrite = (queries: string[]) =>
-        formatSql(queries.find((query) => query.includes('ADD FOREIGN KEY')) ?? '')
-      const expectedForeignKeyWrite = (sourceColumn: string) =>
-        formatSql(
-          `ALTER TABLE IF EXISTS public.users DROP CONSTRAINT IF EXISTS fk_users_org_id; ALTER TABLE public.users ADD FOREIGN KEY (${sourceColumn}) REFERENCES public.organizations (id) ON DELETE CASCADE;`
-        )
-
-      it('points the key at the new name once the rename is written', async () => {
+      it('targets the renamed column when replacing the key', async () => {
         const queries: string[] = []
         await run(queries, false)
-        expect(foreignKeyWrite(queries)).toBe(expectedForeignKeyWrite('organization_id'))
+        expect(expectTransaction(queries)).toMatch(
+          /DROP CONSTRAINT IF EXISTS fk_users_org_id.*RENAME COLUMN org_id TO organization_id.*ADD FOREIGN KEY \(organization_id\) REFERENCES public.organizations \(id\).*ON DELETE CASCADE/s
+        )
       })
 
-      it('refreshes table metadata but not the foreign key list when the key write fails after the rename was written', async () => {
+      it('refreshes table metadata but preserves pending foreign key edits on failure', async () => {
         const queryClient = getQueryClient()
         const tableEditorKey = tableEditorKeys.tableEditor(projectRef, tableWithOrgId.id)
         const foreignKeysKey = databaseKeys.foreignKeyConstraints(projectRef, 'public')
@@ -610,11 +732,11 @@ describe('SidePanelEditor.utils telemetry', () => {
         expect(queryClient.getQueryState(foreignKeysKey)?.isInvalidated).toBe(false)
       })
 
-      it('keeps the key on the current name when the rename fails', async () => {
+      it('does not issue a second request against the original name on rename failure', async () => {
         const queries: string[] = []
-        const result = await run(queries, true)
-        expect(result.hasError).toBe(true)
-        expect(foreignKeyWrite(queries)).toBe(expectedForeignKeyWrite('org_id'))
+        await expect(run(queries, true)).rejects.toThrow()
+        expect(queries).toHaveLength(1)
+        expect(expectTransaction(queries)).toContain('ADD FOREIGN KEY (organization_id)')
       })
     })
 
@@ -687,16 +809,18 @@ describe('SidePanelEditor.utils telemetry', () => {
       })
     })
 
-    it('reports hasError when adding a column fails', async () => {
-      mockPgMeta({ failAddColumn: true })
+    it('rejects the whole save without reporting success if adding a column fails', async () => {
+      const queries: string[] = []
+      mockPgMeta({ failAddColumn: true, queries })
+      await expect(
+        updateTable({
+          ...updateTableArgs,
+          payload: { rls_enabled: true },
+          columns: [idField, newEmailField],
+        })
+      ).rejects.toThrow()
 
-      const { hasError } = await updateTable({
-        ...updateTableArgs,
-        payload: {},
-        columns: [idField, newEmailField],
-      })
-
-      expect(hasError).toBe(true)
+      expect(expectTransaction(queries)).toMatch(/ENABLE ROW LEVEL SECURITY.*ADD COLUMN email/s)
       expect(mockTrack).not.toHaveBeenCalled()
     })
   })
