@@ -1,0 +1,72 @@
+name: Table Editor transaction checks
+on:
+  push:
+    branches: ['verify/check-48977-editor']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'felipewatter/supabase'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - change: editor
+            revision: 19567657def788f49807ed8f2af66f0de8e21fc7
+            sources: apps/studio/components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.tsx apps/studio/data/database-columns/database-column-update-mutation.ts packages/pg-meta/src/pg-meta-tables.ts apps/studio/data/tables/table-update-mutation.ts apps/studio/data/database-columns/database-column-delete-mutation.ts apps/studio/data/database-columns/database-column-create-mutation.ts apps/studio/components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.tsx packages/pg-meta/src/sql/studio/table-editor/identity.ts packages/pg-meta/src/sql/studio/table-editor/table.ts
+            test: components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.telemetry.test.ts
+            suite: components/interfaces/TableGridEditor/SidePanelEditor/
+            lint: components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.tsx data/database-columns/database-column-update-mutation.ts components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.telemetry.test.ts data/tables/table-update-mutation.ts data/database-columns/database-column-delete-mutation.ts data/database-columns/database-column-create-mutation.ts components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.tsx
+    env:
+      TURBO_TELEMETRY_DISABLED: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+      SKIP_ASSET_UPLOAD: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ matrix.revision }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Install pinned dependencies
+        run: |
+          git rev-parse HEAD
+          npm install --global pnpm@12.21.0
+          pnpm --filter studio... --filter supabase install --frozen-lockfile --ignore-scripts
+      - name: Verify the regression against the parent
+        run: |
+          git restore --source=HEAD^ --worktree -- ${{ matrix.sources }}
+          if pnpm --filter studio exec vitest run --retry=0 ${{ matrix.test }} -t "submits the column and key replacement|keeps the column edit and foreign key|uses the destination for column edits" > "$RUNNER_TEMP/before.log" 2>&1; then
+            echo 'Unexpected pass on parent'
+            exit 1
+          fi
+          tail -65 "$RUNNER_TEMP/before.log"
+          grep -F 'AssertionError' "$RUNNER_TEMP/before.log"
+          git restore --worktree -- ${{ matrix.sources }}
+      - name: Run regression tests
+        run: |
+          git diff --exit-code
+          pnpm --filter studio exec vitest run --retry=0 --maxWorkers=1 ${{ matrix.suite }}
+      - name: Check formatting and types
+        if: always() && !cancelled()
+        run: |
+          pnpm format:check
+          pnpm --filter studio exec oxlint ${{ matrix.lint }}
+          pnpm --filter @supabase/pg-meta run typecheck
+          pnpm --filter studio exec tsc --noEmit --singleThreaded
+      - name: Check pg-meta against PostgreSQL
+        if: always() && !cancelled()
+        run: pnpm --filter @supabase/pg-meta exec bash test/run-tests.sh pnpm exec vitest run --maxWorkers=2 tables columns
+      - name: Studio lint ratchet
+        if: always() && !cancelled()
+        run: pnpm --filter studio run lint:ratchet
+      - name: Build Studio without uploads
+        if: always() && !cancelled()
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: npm run build -- --filter=studio --concurrency=1 --env-mode=loose
