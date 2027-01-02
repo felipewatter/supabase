@@ -1,0 +1,60 @@
+name: Studio config checks
+on:
+  push:
+    branches: ['verify/data-api-v2']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'felipewatter/supabase'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      TURBO_TELEMETRY_DISABLED: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+      SKIP_ASSET_UPLOAD: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: d9624277747f1f1adcefb9b8a4161f31c2e8c40d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Install pinned dependencies
+        run: |
+          git rev-parse HEAD
+          npm install --global pnpm@12.21.0
+          pnpm --filter studio... --filter supabase install --frozen-lockfile --ignore-scripts
+      - name: Regression on parent
+        run: |
+          git restore --source=HEAD^ --worktree -- apps/studio/components/interfaces/Settings/API/PostgrestConfig.tsx
+          if pnpm --filter studio exec vitest run --retry=0 components/interfaces/Settings/API/PostgrestConfig.platform.test.tsx > "$RUNNER_TEMP/before.log" 2>&1; then
+            echo 'Unexpected pass on parent'
+            exit 1
+          fi
+          git restore --worktree -- apps/studio/components/interfaces/Settings/API/PostgrestConfig.tsx
+          grep -E "Test Files|Tests +|TestingLibraryElementError|AssertionError|FAIL " "$RUNNER_TEMP/before.log" | head -20
+          grep -F 'Failed to retrieve API settings' "$RUNNER_TEMP/before.log" | head -2
+      - name: Check Data API settings
+        if: always() && !cancelled()
+        run: |
+          git diff --exit-code
+          pnpm --filter studio exec vitest run --retry=0 --maxWorkers=1 components/interfaces/Settings/API/
+      - name: Check types and formatting
+        if: always() && !cancelled()
+        run: |
+          pnpm format:check
+          pnpm --filter studio exec oxlint components/interfaces/Settings/API/PostgrestConfig.tsx components/interfaces/Settings/API/PostgrestConfig.platform.test.tsx
+          pnpm --filter studio exec tsc --noEmit --singleThreaded
+      - name: Studio lint ratchet
+        if: always() && !cancelled()
+        run: pnpm --filter studio run lint:ratchet
+      - name: Build Studio without uploads
+        run: |
+          echo '{"API_URL":"http://127.0.0.1:54321"}' > keys.json
+          node scripts/generateLocalEnv.js
+          rm keys.json
+          MODE=test NODE_OPTIONS="--max-old-space-size=6144" npm run build -- --filter=studio --concurrency=1 --env-mode=loose
