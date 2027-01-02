@@ -1,0 +1,101 @@
+name: Table Editor review checks
+on:
+  push:
+    branches: ['verify/pr55926-one']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'felipewatter/supabase'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      TURBO_TELEMETRY_DISABLED: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+      SKIP_ASSET_UPLOAD: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: 9e3705d38c525609958d7dda76a9855ef6d34d9a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Install pinned dependencies
+        run: |
+          git rev-parse HEAD
+          npm install --global pnpm@12.21.0
+          pnpm --filter studio... --filter supabase install --frozen-lockfile --ignore-scripts
+      - name: Verify the regression against the parent
+        run: |
+          git restore --source=HEAD^ --worktree -- apps/studio/components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.tsx apps/studio/components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.tsx packages/pg-meta/src/sql/studio/table-editor/identity.ts packages/pg-meta/src/sql/studio/table-editor/foreign-keys.ts packages/pg-meta/src/sql/studio/table-editor/primary-keys.ts
+          if pnpm --filter studio exec vitest run --retry=0 components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.telemetry.test.ts -t "does not acknowledge an FK-only|propagates a sequence failure|sends a rename and primary key" > "$RUNNER_TEMP/before.log" 2>&1; then
+            echo 'Unexpected pass on parent'
+            exit 1
+          fi
+          tail -65 "$RUNNER_TEMP/before.log"
+          grep -F 'AssertionError' "$RUNNER_TEMP/before.log"
+          git restore --worktree -- apps/studio/components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.tsx apps/studio/components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.tsx packages/pg-meta/src/sql/studio/table-editor/identity.ts packages/pg-meta/src/sql/studio/table-editor/foreign-keys.ts packages/pg-meta/src/sql/studio/table-editor/primary-keys.ts
+      - name: Run regression tests
+        run: |
+          git diff --exit-code
+          pnpm --filter studio exec vitest run --retry=0 --maxWorkers=1 components/interfaces/TableGridEditor/SidePanelEditor/
+      - name: Check formatting and types
+        if: always() && !cancelled()
+        run: |
+          pnpm format:check
+          pnpm --filter studio exec oxlint components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.tsx components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.tsx components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.telemetry.test.ts
+          pnpm --filter @supabase/pg-meta run typecheck
+          pnpm --filter studio exec tsc --noEmit --singleThreaded
+      - name: Check pg-meta against PostgreSQL
+        if: always() && !cancelled()
+        run: pnpm --filter @supabase/pg-meta exec bash test/run-tests.sh pnpm exec vitest run --maxWorkers=2 tables columns
+      - name: Studio lint ratchet
+        if: always() && !cancelled()
+        run: pnpm --filter studio run lint:ratchet
+  browser:
+    if: github.repository == 'felipewatter/supabase'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      TURBO_TELEMETRY_DISABLED: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+      SKIP_ASSET_UPLOAD: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: 9e3705d38c525609958d7dda76a9855ef6d34d9a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Install pinned dependencies
+        run: |
+          git rev-parse HEAD
+          npm install --global pnpm@12.21.0
+          pnpm --filter studio... --filter e2e-studio... --filter supabase install --frozen-lockfile --ignore-scripts
+      - name: Build local Studio without uploads
+        run: |
+          echo '{"API_URL":"http://127.0.0.1:54321"}' > keys.json
+          node scripts/generateLocalEnv.js
+          MODE=test NODE_OPTIONS="--max-old-space-size=6144" npm run build -- --filter=studio --concurrency=1 --env-mode=loose
+      - name: Install Chromium
+        run: pnpm -C e2e/studio exec playwright install chromium --with-deps --only-shell
+      - name: Start disposable local Supabase
+        run: |
+          pnpm exec supabase --version
+          pnpm exec supabase start --exclude studio,mailpit --workdir ./e2e/studio > "$RUNNER_TEMP/start.log" 2>&1 || { grep -Ei 'failed|error|denied|unhealthy' "$RUNNER_TEMP/start.log" | tail -12; exit 1; }
+          pnpm exec supabase status --output json --workdir ./e2e/studio > keys.json
+          node scripts/generateLocalEnv.js
+          rm keys.json
+      - name: Test Table Editor in Chromium
+        run: |
+          cd e2e/studio
+          pnpm run e2e features/table-editor.spec.ts --workers=1 --retries=0 --reporter=list --grep "sidebar actions works|column actions works|can create and remove foreign key|shortcut saves fk|create a table in a single transaction"
+      - name: Stop disposable stack
+        if: always()
+        run: pnpm exec supabase stop --no-backup --workdir ./e2e/studio || true
