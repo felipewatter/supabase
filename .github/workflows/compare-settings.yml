@@ -1,0 +1,39 @@
+name: Studio config checks
+on:
+  push:
+    branches: ['verify/data-api-sim1']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'felipewatter/supabase'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      TURBO_TELEMETRY_DISABLED: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+      SKIP_ASSET_UPLOAD: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Install pinned dependencies
+        run: |
+          git rev-parse HEAD
+          npm install --global pnpm@12.21.0
+          pnpm --filter studio... --filter supabase install --frozen-lockfile --ignore-scripts
+      - name: Check reported conditions before the PR
+        run: |
+          git restore --source=HEAD~2 --worktree -- apps/studio/components/interfaces/Settings/API/PostgrestConfig.tsx
+          pnpm --filter studio exec vitest run --retry=0 components/interfaces/Settings/API/PostgrestConfig.simulation.platform.test.tsx
+      - name: Check reported conditions with the PR
+        if: always() && !cancelled()
+        run: |
+          git restore --worktree -- apps/studio/components/interfaces/Settings/API/PostgrestConfig.tsx
+          git diff --exit-code
+          pnpm --filter studio exec vitest run --retry=0 --maxWorkers=1 components/interfaces/Settings/API/
