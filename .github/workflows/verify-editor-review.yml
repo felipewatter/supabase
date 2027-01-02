@@ -1,0 +1,134 @@
+name: Table Editor review checks
+on:
+  push:
+    branches: ['verify/pr55926-two']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'felipewatter/supabase'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      TURBO_TELEMETRY_DISABLED: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+      SKIP_ASSET_UPLOAD: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: 491497d9deee6bc677c7e7c15d5c6571ed6b160a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Install pinned dependencies
+        run: |
+          git rev-parse HEAD
+          npm install --global pnpm@12.21.0
+          pnpm --filter studio... --filter supabase install --frozen-lockfile --ignore-scripts
+      - name: Verify the regression against the parent
+        run: |
+          git restore --source=HEAD^ --worktree -- apps/studio/components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.tsx apps/studio/components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.tsx packages/pg-meta/src/sql/studio/table-editor/identity.ts packages/pg-meta/src/sql/studio/table-editor/foreign-keys.ts packages/pg-meta/src/sql/studio/table-editor/primary-keys.ts
+          if pnpm --filter studio exec vitest run --retry=0 components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.telemetry.test.ts -t "does not acknowledge an FK-only|propagates a sequence failure|sends a rename and primary key" > "$RUNNER_TEMP/before.log" 2>&1; then
+            echo 'Unexpected pass on parent'
+            exit 1
+          fi
+          tail -65 "$RUNNER_TEMP/before.log"
+          grep -F 'AssertionError' "$RUNNER_TEMP/before.log"
+          git restore --worktree -- apps/studio/components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.tsx apps/studio/components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.tsx packages/pg-meta/src/sql/studio/table-editor/identity.ts packages/pg-meta/src/sql/studio/table-editor/foreign-keys.ts packages/pg-meta/src/sql/studio/table-editor/primary-keys.ts
+      - name: Run regression tests
+        run: |
+          git diff --exit-code
+          pnpm --filter studio exec vitest run --retry=0 --maxWorkers=1 components/interfaces/TableGridEditor/SidePanelEditor/
+      - name: Check formatting and types
+        if: always() && !cancelled()
+        run: |
+          pnpm format:check
+          pnpm --filter studio exec oxlint components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.tsx components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.tsx components/interfaces/TableGridEditor/SidePanelEditor/SidePanelEditor.utils.telemetry.test.ts
+          pnpm --filter @supabase/pg-meta run typecheck
+          pnpm --filter studio exec tsc --noEmit --singleThreaded
+      - name: Check pg-meta against PostgreSQL
+        if: always() && !cancelled()
+        run: |
+          cat > packages/pg-meta/editor-check.cjs <<'SCRIPT'
+          const { Client } = require('pg')
+          const assert = require('node:assert/strict')
+          const url = new URL(process.env.DATABASE_URL)
+          assert.equal(url.hostname, 'localhost')
+          const admin=new Client({connectionString:url.href})
+          async function check() {
+            await admin.connect()
+            await admin.query('create database editor_copy_test')
+            url.pathname='/editor_copy_test'
+            const a=new Client({connectionString:url.href})
+            const b=new Client({connectionString:url.href})
+            await Promise.all([a.connect(),b.connect()])
+            try {
+              await a.query("create table organizations(id bigint primary key); insert into organizations values (7);create table users(id bigint generated always as identity (start with -5 increment by -2) primary key,org_id bigint);insert into users(org_id) select 7 from generate_series(1,20000)")
+              const batch="BEGIN;\nCREATE TABLE public.users_copy (LIKE public.users INCLUDING ALL);\n\nINSERT INTO public.users_copy OVERRIDING SYSTEM VALUE SELECT * FROM public.users;\nSELECT pg_catalog.setval(seqrelid,\n    CASE WHEN seqincrement < 0\n      THEN (SELECT MIN(id) FROM public.users_copy)\n      ELSE (SELECT MAX(id) FROM public.users_copy)\n    END)\n  FROM pg_catalog.pg_sequence\n  WHERE seqrelid = pg_catalog.pg_get_serial_sequence('public.users_copy', 'id')::regclass;\nALTER TABLE public.users_copy ADD FOREIGN KEY (org_id) REFERENCES public.organizations (id)  ;\nALTER TABLE public.users_copy ENABLE ROW LEVEL SECURITY;\nCOMMIT;"
+              const cut=batch.indexOf('ALTER TABLE public.users_copy ADD FOREIGN KEY')
+              assert.ok(cut>batch.indexOf('pg_catalog.setval'))
+              await a.query(batch.slice(0,cut))
+              await b.query("set lock_timeout='1s'")
+              await b.query("insert into organizations values(8)")
+              await b.query("update organizations set id=9 where id=8")
+              await b.query("delete from organizations where id=9")
+              await a.query(batch.slice(cut))
+              assert.equal((await a.query('insert into users_copy(org_id) values (7) returning id::int')).rows[0].id,-40005)
+              await a.query("insert into users_copy(org_id) values (8)").then(()=>assert.fail(),e=>assert.equal(e.code,'23503'))
+              console.log('Verified concurrent parent writes before validation, descending identity and enforced FK on 20000 copied rows')
+            } finally {await Promise.all([a.end(),b.end()])}
+          }
+          check().catch(e=>{console.error(e.message);process.exitCode=1}).finally(()=>admin.end())
+          SCRIPT
+          pnpm --filter @supabase/pg-meta exec bash test/run-tests.sh bash -ec 'pnpm exec vitest run --maxWorkers=2 tables columns && node editor-check.cjs'
+          rm packages/pg-meta/editor-check.cjs
+      - name: Studio lint ratchet
+        if: always() && !cancelled()
+        run: pnpm --filter studio run lint:ratchet
+  browser:
+    if: github.repository == 'felipewatter/supabase'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      TURBO_TELEMETRY_DISABLED: '1'
+      NEXT_TELEMETRY_DISABLED: '1'
+      SKIP_ASSET_UPLOAD: '1'
+      GOMAXPROCS: '2'
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: 491497d9deee6bc677c7e7c15d5c6571ed6b160a
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .nvmrc
+      - name: Install pinned dependencies
+        run: |
+          git rev-parse HEAD
+          npm install --global pnpm@12.21.0
+          pnpm --filter studio... --filter e2e-studio... --filter supabase install --frozen-lockfile --ignore-scripts
+      - name: Build local Studio without uploads
+        run: |
+          echo '{"API_URL":"http://127.0.0.1:54321"}' > keys.json
+          node scripts/generateLocalEnv.js
+          MODE=test NODE_OPTIONS="--max-old-space-size=6144" npm run build -- --filter=studio --concurrency=1 --env-mode=loose
+      - name: Install Chromium
+        run: pnpm -C e2e/studio exec playwright install chromium --with-deps --only-shell
+      - name: Start disposable local Supabase
+        run: |
+          pnpm exec supabase --version
+          pnpm exec supabase start --exclude studio,mailpit --workdir ./e2e/studio > "$RUNNER_TEMP/start.log" 2>&1 || { grep -Ei 'failed|error|denied|unhealthy' "$RUNNER_TEMP/start.log" | tail -12; exit 1; }
+          pnpm exec supabase status --output json --workdir ./e2e/studio > keys.json
+          node scripts/generateLocalEnv.js
+          rm keys.json
+      - name: Test Table Editor in Chromium
+        run: |
+          cd e2e/studio
+          pnpm run e2e features/table-editor.spec.ts --workers=1 --retries=0 --reporter=list --grep "sidebar actions works|column actions works|can create and remove foreign key|shortcut saves fk|create a table in a single transaction"
+      - name: Stop disposable stack
+        if: always()
+        run: pnpm exec supabase stop --no-backup --workdir ./e2e/studio || true
